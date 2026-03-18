@@ -10,7 +10,15 @@ import { pool } from "./db";
 
 
 const app = express();
-app.use(cors());
+const allowedOrigins = [
+  "http://localhost:5173",
+  "https://ai-brainstorm-lilac.vercel.app/"
+];
+
+app.use(cors({
+  origin: allowedOrigins,
+  credentials: true
+}));
 app.use(express.json());
 
 
@@ -27,7 +35,8 @@ const colors = ["#ef4444", "#3b82f6", "#10b981", "#f59e0b", "#8b5cf6"];
 
 const io = new Server(server, {
   cors: {
-    origin: "*",
+    origin: allowedOrigins,
+    methods: ["GET", "POST"]
   },
 });
 
@@ -48,6 +57,7 @@ socket.on("join-room", async (roomId) => {
     color: colors[Math.floor(Math.random() * colors.length)]
   };
 
+  roomUsers[roomId] = roomUsers[roomId].filter(u => u.id !== socket.id);
   roomUsers[roomId].push(user);
 
   io.to(roomId).emit("users-update", roomUsers[roomId]);
@@ -60,30 +70,42 @@ socket.on("join-room", async (roomId) => {
   socket.emit("load-events", events.rows);
 
 });
-   socket.on("add-note", async (note) => {
+socket.on("add-note", async (note) => {
 
-  await pool.query(
-    "INSERT INTO notes (id, room_id, text, x, y) VALUES ($1,$2,$3,$4,$5)",
-    [note.id, note.roomId, note.text, note.x, note.y]
-  );
+  try {
 
-  io.to(note.roomId).emit("note-added", note);
+    await pool.query(
+      "INSERT INTO notes (id, room_id, text, x, y) VALUES ($1,$2,$3,$4,$5)",
+      [note.id, note.roomId, note.text, note.x, note.y]
+    );
+
+    io.to(note.roomId).emit("note-added", note);
+
+  } catch (err) {
+    console.error("DB error (add-note):", err);
+  }
 
 });
 
 socket.on("move-note", async (note) => {
 
-  await pool.query(
-    "INSERT INTO board_events (id, room_id, type, payload) VALUES ($1,$2,$3,$4)",
-    [
-      crypto.randomUUID(),
-      note.roomId,
-      "note_moved",
-      note
-    ]
-  );
+  try {
 
-  socket.to(note.roomId).emit("note-moved", note);
+    await pool.query(
+      "INSERT INTO board_events (id, room_id, type, payload) VALUES ($1,$2,$3,$4)",
+      [
+        crypto.randomUUID(),
+        note.roomId,
+        "note_moved",
+        note
+      ]
+    );
+
+    socket.to(note.roomId).emit("note-moved", note);
+
+  } catch (err) {
+    console.error("DB error (move-note):", err);
+  }
 
 });
 
@@ -93,22 +115,28 @@ socket.on("move-note", async (note) => {
 
 socket.on("delete-note", async (note) => {
 
-  await pool.query(
-    "DELETE FROM notes WHERE id=$1",
-    [note.id]
-  );
+  try {
 
-  await pool.query(
-    "INSERT INTO board_events (id, room_id, type, payload) VALUES ($1,$2,$3,$4)",
-    [
-      crypto.randomUUID(),
-      note.roomId,
-      "note_deleted",
-      note
-    ]
-  );
+    await pool.query(
+      "DELETE FROM notes WHERE id=$1",
+      [note.id]
+    );
 
-  io.to(note.roomId).emit("note-deleted", note);
+    await pool.query(
+      "INSERT INTO board_events (id, room_id, type, payload) VALUES ($1,$2,$3,$4)",
+      [
+        crypto.randomUUID(),
+        note.roomId,
+        "note_deleted",
+        note
+      ]
+    );
+
+    io.to(note.roomId).emit("note-deleted", note);
+
+  } catch (err) {
+    console.error("DB error (delete-note):", err);
+  }
 
 });
 
@@ -119,9 +147,15 @@ socket.on("delete-note", async (note) => {
     roomUsers[roomId] = roomUsers[roomId].filter(
       (user) => user.id !== socket.id
     );
+    if (roomUsers[roomId].length === 0) {
+  delete roomUsers[roomId];
+}
+    
 
     io.to(roomId).emit("users-update", roomUsers[roomId]);
   }
+
+  
 
   console.log("User disconnected");
 });
@@ -226,50 +260,79 @@ ${text}
 
 app.post("/undo", async (req, res) => {
 
-  const { roomId } = req.body;
+  try {
 
-  const lastEvent = await pool.query(
-    "SELECT id FROM board_events WHERE room_id=$1 ORDER BY created_at DESC LIMIT 1",
-    [roomId]
-  );
+    const { roomId } = req.body;
 
-  if (lastEvent.rows.length === 0) {
-    return res.json({ success: false });
+    const lastEvent = await pool.query(
+      "SELECT id FROM board_events WHERE room_id=$1 ORDER BY created_at DESC LIMIT 1",
+      [roomId]
+    );
+
+    if (lastEvent.rows.length === 0) {
+      return res.json({ success: false });
+    }
+
+    await pool.query(
+      "DELETE FROM board_events WHERE id=$1",
+      [lastEvent.rows[0].id]
+    );
+
+    // reload board
+    const events = await pool.query(
+      "SELECT * FROM board_events WHERE room_id=$1 ORDER BY created_at ASC",
+      [roomId]
+    );
+
+    io.to(roomId).emit("load-events", events.rows);
+
+    res.json({ success: true });
+
+  } catch (err) {
+    console.error("Undo error:", err);
+    res.status(500).json({ error: "Undo failed" });
   }
-
-  await pool.query(
-    "DELETE FROM board_events WHERE id=$1",
-    [lastEvent.rows[0].id]
-  );
-
-  res.json({ success: true });
 
 });
 
 app.post("/create-board", async (req, res) => {
 
-  const { name } = req.body;
+  try {
 
-  const id = name
-    .toLowerCase()
-    .replace(/\s+/g, "-");
+    const { name } = req.body;
 
-  await pool.query(
-    "INSERT INTO boards (id,name) VALUES ($1,$2)",
-    [id, name]
-  );
+    const id = name
+      .toLowerCase()
+      .replace(/\s+/g, "-");
 
-  res.json({ id });
+    await pool.query(
+      "INSERT INTO boards (id,name) VALUES ($1,$2)",
+      [id, name]
+    );
+
+    res.json({ id });
+
+  } catch (err) {
+    console.error("Create board error:", err);
+    res.status(500).json({ error: "Failed to create board" });
+  }
 
 });
 
 app.get("/boards", async (req, res) => {
 
-  const boards = await pool.query(
-    "SELECT * FROM boards ORDER BY created_at DESC"
-  );
+  try {
 
-  res.json(boards.rows);
+    const boards = await pool.query(
+      "SELECT * FROM boards ORDER BY created_at DESC"
+    );
+
+    res.json(boards.rows);
+
+  } catch (err) {
+    console.error("Fetch boards error:", err);
+    res.status(500).json({ error: "Failed to fetch boards" });
+  }
 
 });
 
